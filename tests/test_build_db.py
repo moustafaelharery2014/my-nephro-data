@@ -13,6 +13,7 @@ import unittest
 from unittest import mock
 import zipfile
 
+import requests
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -655,6 +656,139 @@ class TestBuildDb(unittest.TestCase):
                 self.assertIn("creatinine clearance < 30 mL/min", row["renal_impairment_text"])
             finally:
                 conn.close()
+
+    def _make_mock_response(
+        self,
+        status_code: int,
+        headers: dict[str, str] | None = None,
+    ) -> mock.MagicMock:
+        resp = mock.MagicMock(spec=requests.Response)
+        resp.status_code = status_code
+        resp.headers = headers or {}
+        if status_code >= 400:
+            err = requests.HTTPError(f"{status_code} Error", response=resp)
+            resp.raise_for_status.side_effect = err
+        else:
+            resp.raise_for_status.return_value = None
+        return resp
+
+    def test_http_429_retry_with_and_without_retry_after(self) -> None:
+        # 1st attempt: 429 without Retry-After -> backoff[0] = 20s
+        # 2nd attempt: 429 with Retry-After: 5 -> max(5, 20) = 20s
+        # 3rd attempt: 429 with Retry-After: 55 -> max(55, 20) = 55s
+        # 4th attempt: 429 with non-numeric Retry-After -> backoff[3] = 90s
+        # 5th attempt: 200 OK
+        r1 = self._make_mock_response(429)
+        r2 = self._make_mock_response(429, {"Retry-After": "5"})
+        r3 = self._make_mock_response(429, {"Retry-After": "55"})
+        r4 = self._make_mock_response(429, {"Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"})
+        r5 = self._make_mock_response(200)
+
+        session = mock.MagicMock(spec=requests.Session)
+        session.get.side_effect = [r1, r2, r3, r4, r5]
+
+        with mock.patch("scripts.build_db.time.sleep") as mock_sleep:
+            result = build_db._http_get_with_retries(
+                session, "https://download.open.fda.gov/drug/label/part13.zip", stream=True
+            )
+
+        self.assertIs(result, r5)
+        self.assertEqual(session.get.call_count, 5)
+        self.assertEqual(
+            [call.args[0] for call in mock_sleep.call_args_list],
+            [20, 20, 55, 90],
+        )
+        for failed_resp in (r1, r2, r3, r4):
+            failed_resp.close.assert_called_once()
+
+    def test_http_429_full_backoff_schedule_and_5xx_retries(self) -> None:
+        # 5 consecutive 429s without Retry-After followed by 200 on the 6th attempt.
+        rate_limited = [self._make_mock_response(429) for _ in range(5)]
+        ok_resp = self._make_mock_response(200)
+        session = mock.MagicMock(spec=requests.Session)
+        session.get.side_effect = [*rate_limited, ok_resp]
+
+        with mock.patch("scripts.build_db.time.sleep") as mock_sleep:
+            result = build_db._http_get_with_retries(
+                session, "https://download.open.fda.gov/drug/label/part13.zip"
+            )
+
+        self.assertIs(result, ok_resp)
+        self.assertEqual(session.get.call_count, 6)
+        self.assertEqual(
+            [call.args[0] for call in mock_sleep.call_args_list],
+            [20, 40, 65, 90, 120],
+        )
+
+        # Transient 503 + ConnectionError should use the shorter [3, 6, 12, 24, 48] schedule.
+        r_503 = self._make_mock_response(503)
+        r_ok = self._make_mock_response(200)
+        session2 = mock.MagicMock(spec=requests.Session)
+        session2.get.side_effect = [r_503, requests.ConnectionError("reset"), r_ok]
+
+        with mock.patch("scripts.build_db.time.sleep") as mock_sleep2:
+            result2 = build_db._http_get_with_retries(
+                session2, "https://download.open.fda.gov/drug/label/part14.zip"
+            )
+
+        self.assertIs(result2, r_ok)
+        self.assertEqual(
+            [call.args[0] for call in mock_sleep2.call_args_list],
+            [3, 6],
+        )
+
+    def test_inter_partition_delay_and_user_agent(self) -> None:
+        self.assertEqual(
+            build_db.USER_AGENT,
+            "MyNephroDataBuilder/1.0 (+https://github.com/moustafaelharery2014/my-nephro-data)",
+        )
+        self.assertEqual(build_db.DEFAULT_INTER_PARTITION_DELAY, 4.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            records = _reference_six_drug_records()
+            z1 = _write_openfda_zip(tmp_path / "p1.zip", records[:3], "p1.json")
+            z2 = _write_openfda_zip(tmp_path / "p2.zip", records[3:], "p2.json")
+            extra_path = tmp_path / "extra.json"
+            extra_path.write_text("[]", encoding="utf-8")
+
+            fake_partitions = [
+                {"file": "https://download.open.fda.gov/p1.zip", "display_name": "p1"},
+                {"file": "https://download.open.fda.gov/p2.zip", "display_name": "p2"},
+            ]
+            source_map = {
+                "https://download.open.fda.gov/p1.zip": z1,
+                "https://download.open.fda.gov/p2.zip": z2,
+            }
+
+            captured_user_agents: list[str] = []
+
+            def fake_download(session: requests.Session, url: str, dest: Path, timeout: int = 180) -> None:
+                captured_user_agents.append(str(session.headers.get("User-Agent")))
+                dest.write_bytes(source_map[url].read_bytes())
+
+            with (
+                mock.patch(
+                    "scripts.build_db.fetch_openfda_partitions",
+                    return_value=("2026-12-20", fake_partitions),
+                ),
+                mock.patch(
+                    "scripts.build_db.download_file_streaming",
+                    side_effect=fake_download,
+                ),
+                mock.patch("scripts.build_db.time.sleep") as mock_sleep,
+            ):
+                build_db.build_database(
+                    output_dir=tmp_path / "dist",
+                    manifest_root_path=tmp_path / "manifest.json",
+                    extra_drugs_path=extra_path,
+                    min_drugs=6,
+                    skip_ema=True,
+                )
+
+            self.assertEqual(captured_user_agents, [build_db.USER_AGENT, build_db.USER_AGENT])
+            # Exactly one inter-partition sleep of 4.0s between partition 1 and partition 2.
+            self.assertEqual([call.args[0] for call in mock_sleep.call_args_list], [4.0])
 
 
 if __name__ == "__main__":

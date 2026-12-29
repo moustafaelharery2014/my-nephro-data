@@ -51,6 +51,15 @@ DAILYMED_URL_TEMPLATE = (
 )
 
 DEFAULT_REPO = "moustafaelharery2014/my-nephro-data"
+USER_AGENT = (
+    "MyNephroDataBuilder/1.0 "
+    "(+https://github.com/moustafaelharery2014/my-nephro-data)"
+)
+DEFAULT_INTER_PARTITION_DELAY = 4.0
+HTTP_MAX_RETRIES = 6
+RATE_LIMIT_MIN_RETRY_AFTER_SECONDS = 20
+RATE_LIMIT_BACKOFF_SECONDS: tuple[int, ...] = (20, 40, 65, 90, 120)
+TRANSIENT_BACKOFF_SECONDS: tuple[int, ...] = (3, 6, 12, 24, 48)
 DEFAULT_MIN_DRUGS = 1500
 REQUIRED_REFERENCE_DRUGS: tuple[str, ...] = (
     "meropenem",
@@ -711,26 +720,137 @@ def process_openfda_partition_zip(
     return scanned, accepted
 
 
+def _parse_numeric_retry_after(headers: Any) -> int | float | None:
+    """Parse a numeric Retry-After header value in seconds, or return None."""
+    if not headers:
+        return None
+    raw = headers.get("Retry-After")
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        value = float(text)
+    except ValueError:
+        return None
+    if value < 0:
+        return None
+    return int(value) if value.is_integer() else value
+
+
+def _backoff_for_attempt(schedule: Sequence[int], attempt: int) -> int:
+    index = min(max(attempt - 1, 0), len(schedule) - 1)
+    return schedule[index]
+
+
 def _http_get_with_retries(
     session: requests.Session,
     url: str,
     *,
     timeout: int = 60,
     stream: bool = False,
-    retries: int = 3,
+    retries: int = HTTP_MAX_RETRIES,
 ) -> requests.Response:
+    """Perform an HTTP GET with rate-limit (429) and transient (5xx/network) backoff."""
     last_error: Exception | None = None
     for attempt in range(1, retries + 1):
+        response: requests.Response | None = None
         try:
             response = session.get(url, timeout=timeout, stream=stream)
+            status_code = response.status_code
+
+            if status_code == 429:
+                if attempt < retries:
+                    retry_after = _parse_numeric_retry_after(response.headers)
+                    if retry_after is not None:
+                        sleep_s: int | float = max(
+                            retry_after, RATE_LIMIT_MIN_RETRY_AFTER_SECONDS
+                        )
+                    else:
+                        sleep_s = _backoff_for_attempt(
+                            RATE_LIMIT_BACKOFF_SECONDS, attempt
+                        )
+                    response.close()
+                    LOGGER.warning(
+                        "HTTP 429 Too Many Requests (attempt %d/%d) for %s; "
+                        "sleeping %ss before retry",
+                        attempt,
+                        retries,
+                        url,
+                        sleep_s,
+                    )
+                    time.sleep(sleep_s)
+                    continue
+                response.raise_for_status()
+
+            if 500 <= status_code < 600:
+                if attempt < retries:
+                    sleep_s = _backoff_for_attempt(TRANSIENT_BACKOFF_SECONDS, attempt)
+                    response.close()
+                    LOGGER.warning(
+                        "HTTP %d server error (attempt %d/%d) for %s; "
+                        "retrying in %ss",
+                        status_code,
+                        attempt,
+                        retries,
+                        url,
+                        sleep_s,
+                    )
+                    time.sleep(sleep_s)
+                    continue
+                response.raise_for_status()
+
             response.raise_for_status()
             return response
-        except Exception as exc:  # noqa: BLE001
+
+        except requests.HTTPError as exc:
+            if response is not None:
+                response.close()
+            exc_resp = getattr(exc, "response", None)
+            exc_status = getattr(exc_resp, "status_code", None)
+            last_error = exc
+            if exc_status == 429 and attempt < retries:
+                retry_after = _parse_numeric_retry_after(
+                    getattr(exc_resp, "headers", None)
+                )
+                sleep_s = (
+                    max(retry_after, RATE_LIMIT_MIN_RETRY_AFTER_SECONDS)
+                    if retry_after is not None
+                    else _backoff_for_attempt(RATE_LIMIT_BACKOFF_SECONDS, attempt)
+                )
+                LOGGER.warning(
+                    "HTTP 429 Too Many Requests (attempt %d/%d) for %s; "
+                    "sleeping %ss before retry",
+                    attempt,
+                    retries,
+                    url,
+                    sleep_s,
+                )
+                time.sleep(sleep_s)
+                continue
+            if exc_status is not None and 500 <= exc_status < 600 and attempt < retries:
+                sleep_s = _backoff_for_attempt(TRANSIENT_BACKOFF_SECONDS, attempt)
+                LOGGER.warning(
+                    "HTTP %d server error (attempt %d/%d) for %s; retrying in %ss",
+                    exc_status,
+                    attempt,
+                    retries,
+                    url,
+                    sleep_s,
+                )
+                time.sleep(sleep_s)
+                continue
+            raise
+
+        except (requests.RequestException, OSError) as exc:
+            if response is not None:
+                response.close()
             last_error = exc
             if attempt < retries:
-                sleep_s = 2 ** attempt
+                sleep_s = _backoff_for_attempt(TRANSIENT_BACKOFF_SECONDS, attempt)
                 LOGGER.warning(
-                    "HTTP GET failed (attempt %d/%d) for %s: %s; retrying in %ds",
+                    "HTTP GET failed (attempt %d/%d) for %s: %s; retrying in %ss",
                     attempt,
                     retries,
                     url,
@@ -738,6 +858,9 @@ def _http_get_with_retries(
                     sleep_s,
                 )
                 time.sleep(sleep_s)
+                continue
+            raise
+
     assert last_error is not None
     raise last_error
 
@@ -1398,6 +1521,7 @@ def build_database(
     repo: str = DEFAULT_REPO,
     skip_ema: bool = False,
     max_partitions: int | None = None,
+    inter_partition_delay: float = DEFAULT_INTER_PARTITION_DELAY,
     local_partition_zips: Sequence[Path] | None = None,
     fda_last_updated_override: str | None = None,
     ema_payload_override: Any | None = None,
@@ -1428,11 +1552,7 @@ def build_database(
     fda_last_updated = fda_last_updated_override or ""
 
     session = requests.Session()
-    session.headers.update(
-        {
-            "User-Agent": "my-nephro-data/1.0 (+https://github.com/moustafaelharery2014/my-nephro-data)"
-        }
-    )
+    session.headers.update({"User-Agent": USER_AGENT})
 
     try:
         if local_partition_zips is not None:
@@ -1453,6 +1573,7 @@ def build_database(
                 partitions = partitions[:max_partitions]
 
             total_parts = len(partitions)
+            downloaded_partitions = 0
             with tempfile.TemporaryDirectory(prefix="openfda_part_") as tmp_dir:
                 tmp_root = Path(tmp_dir)
                 for idx, part in enumerate(partitions, start=1):
@@ -1460,6 +1581,14 @@ def build_database(
                     if not file_url:
                         LOGGER.warning("Skipping partition %d with missing 'file' URL", idx)
                         continue
+                    if downloaded_partitions > 0 and inter_partition_delay > 0:
+                        LOGGER.info(
+                            "Sleeping %.1fs before downloading partition %d/%d",
+                            inter_partition_delay,
+                            idx,
+                            total_parts,
+                        )
+                        time.sleep(inter_partition_delay)
                     zip_path = tmp_root / f"partition_{idx:04d}.zip"
                     LOGGER.info(
                         "Downloading partition %d/%d: %s",
@@ -1469,6 +1598,7 @@ def build_database(
                     )
                     try:
                         download_file_streaming(session, file_url, zip_path)
+                        downloaded_partitions += 1
                         scanned, accepted = process_openfda_partition_zip(
                             zip_path, conn, state
                         )
