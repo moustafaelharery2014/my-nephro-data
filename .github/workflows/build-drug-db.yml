@@ -1,0 +1,79 @@
+name: Build Offline Drug Database
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 3 1 * *'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-drug-db
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install libyajl-dev for fast ijson C streaming
+        run: sudo apt-get update && sudo apt-get install -y libyajl-dev
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run offline unit tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Build and verify offline drug database
+        run: python scripts/build_db.py --output-dir dist
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          DB_VERSION="$(python -c "import json; print(json.load(open('dist/manifest.json', encoding='utf-8'))['db_version'])")"
+          DRUG_COUNT="$(python -c "import json; print(json.load(open('dist/manifest.json', encoding='utf-8'))['drug_count'])")"
+          FDA_UPDATED="$(python -c "import json; print(json.load(open('dist/manifest.json', encoding='utf-8'))['fda_last_updated'])")"
+          EMA_INCLUDED="$(python -c "import json; print(json.load(open('dist/manifest.json', encoding='utf-8'))['ema_included'])")"
+          SHA256_GZIP="$(python -c "import json; print(json.load(open('dist/manifest.json', encoding='utf-8'))['sha256_gzip'])")"
+          TAG="db-${DB_VERSION}"
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release delete "${TAG}" --yes --cleanup-tag
+          elif [ -n "$(git ls-remote --tags origin "refs/tags/${TAG}")" ]; then
+            git push origin ":refs/tags/${TAG}"
+          fi
+
+          gh release create "${TAG}" \
+            dist/my_nephro_drugs.db.gz \
+            dist/manifest.json \
+            --latest \
+            --title "Offline Drug Database ${DB_VERSION}" \
+            --notes "$(printf 'Automated zero-AI official offline drug database release.\n\n- **DB Version:** %s\n- **Drug Count:** %s\n- **openFDA Last Updated:** %s\n- **EMA Included:** %s\n- **SHA-256 (gzip):** `%s`\n' "${DB_VERSION}" "${DRUG_COUNT}" "${FDA_UPDATED}" "${EMA_INCLUDED}" "${SHA256_GZIP}")"
+
+      - name: Commit updated manifest.json to main
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          if ! git ls-files --error-unmatch manifest.json >/dev/null 2>&1 || ! git diff --quiet manifest.json; then
+            git add manifest.json
+            git commit -m "chore: update drug database manifest [skip ci]"
+            git push origin HEAD:main
+          else
+            echo "manifest.json is unchanged; skipping commit."
+          fi
