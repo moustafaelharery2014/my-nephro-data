@@ -1,13 +1,13 @@
 {
   "schema_version": 1,
-  "db_version": "2026.12.29",
-  "generated_at_utc": "2026-12-29T01:48:29Z",
-  "fda_last_updated": "2026-12-28",
+  "db_version": "2027.01.01",
+  "generated_at_utc": "2027-01-01T03:49:22Z",
+  "fda_last_updated": "2027-01-01",
   "ema_included": true,
-  "drug_count": 14299,
-  "compressed_size_bytes": 45503829,
-  "uncompressed_size_bytes": 187809792,
-  "sha256_gzip": "41beb62373597e83e400dc464a365cf56d59f903cb5b14a447cc16b7388f9f2a",
-  "sha256_db": "31ab782d2f8aeccdb2a5ceeff580fa70ebd9005361ac0f0d50e0f181a887cca4",
+  "drug_count": 14230,
+  "compressed_size_bytes": 45494884,
+  "uncompressed_size_bytes": 187817984,
+  "sha256_gzip": "93cb3cc9c1e135bea4c1f54aa2d3645d07622674148ef1f71bfac8a1d82e4738",
+  "sha256_db": "e46538299e3d96f9a9864329f4b9ef546ed51a101bd4bb2bd05ec2ac6a347805",
   "download_url": "https://github.com/moustafaelharery2014/my-nephro-data/releases/latest/download/my_nephro_drugs.db.gz"
 }
